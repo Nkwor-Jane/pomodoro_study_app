@@ -120,3 +120,49 @@ class ProgressOut(BaseModel):
     best_streak_days: int
     sessions_this_week: int
     revision_log_count: int
+
+
+class TranscriptMessage(BaseModel):
+    sender: str
+    text: str
+
+
+class BreakNoteGenerate(BaseModel):
+    room_id: int
+    session_id: Optional[int] = None
+    transcript: list[TranscriptMessage] = Field(default_factory=list)
+    revision_notes: list[str] = Field(default_factory=list)
+
+
+class BreakNoteOut(BaseModel):
+    id: int
+    room_id: int
+    session_id: Optional[int]
+    created_by: int
+    transcript: str
+    summary: str
+    action_points: list[str]
+    focus_recommendations: list[str]
+    created_at: datetime
+    used_fallback: bool = False
+
+    class Config:
+        from_attributes = True
+
+
+class NotesChatMessage(BaseModel):
+    role: str  # user | assistant
+    content: str
+
+
+class NotesChatRequest(BaseModel):
+    room_id: int
+    question: str = Field(min_length=1, max_length=2000)
+    note_id: Optional[int] = None
+    history: list[NotesChatMessage] = Field(default_factory=list)
+
+
+class NotesChatResponse(BaseModel):
+    answer: str
+    note_ids: list[int] = Field(default_factory=list)
+

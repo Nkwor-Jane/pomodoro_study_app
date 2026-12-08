@@ -13,6 +13,8 @@ import { ensureNotificationPermission, notify } from "../lib/notifications";
 import { useAuthStore } from "../middleware/useAuthStore";
 import { useStudyStore } from "../middleware/useStudyStore";
 import { useWebRTC } from "../middleware/useWebRTC";
+import AINotesPanel from "./AINotesPanel";
+import NotesChatbot from "./NotesChatbot";
 import VideoGrid from "./VideoGrid";
 
 const formatTime = (seconds: number) => {
@@ -44,9 +46,14 @@ export default function StudyApp() {
     activeSessionId,
     setActiveSessionId,
     resetRoomState,
+    breakNotes,
+    setBreakNotes,
+    upsertBreakNote,
+    selectedBreakNoteId,
+    setSelectedBreakNoteId,
   } = useStudyStore();
 
-  const { sendChat, sendTimerAction } = useWebRTC();
+  const { sendChat, sendTimerAction, sendRoomEvent } = useWebRTC();
   const token = useAuthStore((s) => s.token);
   const [chatInput, setChatInput] = useState("");
   const [videoEnabled, setVideoEnabled] = useState(true);
@@ -54,10 +61,15 @@ export default function StudyApp() {
   const [revisionText, setRevisionText] = useState("");
   const [savingRevision, setSavingRevision] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
+  const [generatingNotes, setGeneratingNotes] = useState(false);
   const { roomName: roomParam } = useParams();
   const navigate = useNavigate();
   const memberCount = useStudyStore((s) => s.memberCount);
   const handlingPhaseEnd = useRef(false);
+  const breakTranscript = useRef<{ sender: string; text: string }[]>([]);
+  const revisionNotesThisBreak = useRef<string[]>([]);
+  const lastMessageCount = useRef(0);
+  const generatingLock = useRef(false);
 
   useEffect(() => {
     ensureNotificationPermission();
@@ -81,6 +93,8 @@ export default function StudyApp() {
         setRoomMeta(room);
         setRoom(room.name);
         setJoinError(null);
+        const notes = await api.listBreakNotes(token, room.id);
+        if (!cancelled) setBreakNotes(notes);
       } catch (e) {
         if (!cancelled) {
           setJoinError(e instanceof Error ? e.message : "Room not found");
@@ -91,7 +105,7 @@ export default function StudyApp() {
     return () => {
       cancelled = true;
     };
-  }, [roomParam, token, setRoom, setRoomMeta]);
+  }, [roomParam, token, setRoom, setRoomMeta, setBreakNotes]);
 
   useEffect(() => {
     if (localStream) {
@@ -106,6 +120,60 @@ export default function StudyApp() {
       if (audioTrack) audioTrack.enabled = audioEnabled;
     }
   }, [audioEnabled, localStream]);
+
+  // Capture chat that happens during break for AI meeting notes.
+  useEffect(() => {
+    if (phase !== "break") {
+      lastMessageCount.current = messages.length;
+      return;
+    }
+    if (messages.length > lastMessageCount.current) {
+      const fresh = messages.slice(lastMessageCount.current);
+      for (const msg of fresh) {
+        breakTranscript.current.push({
+          sender: msg.sender,
+          text: msg.text,
+        });
+      }
+    }
+    lastMessageCount.current = messages.length;
+  }, [messages, phase]);
+
+  const generateAiNotes = async (sessionId?: number | null) => {
+    if (!token || !roomMeta || generatingLock.current) return;
+    generatingLock.current = true;
+    setGeneratingNotes(true);
+    try {
+      const note = await api.generateBreakNotes(token, {
+        room_id: roomMeta.id,
+        session_id: sessionId ?? undefined,
+        transcript: breakTranscript.current,
+        revision_notes: revisionNotesThisBreak.current,
+      });
+      upsertBreakNote(note);
+      sendRoomEvent("ai-notes", { note });
+      addLog({
+        id: Date.now(),
+        type: "note",
+        duration: 0,
+        label: "AI break notes ready",
+      });
+      notify("AI notes ready", "Action points and focus recommendations are in.");
+      breakTranscript.current = [];
+      revisionNotesThisBreak.current = [];
+    } catch (e) {
+      console.error("AI notes failed", e);
+      addLog({
+        id: Date.now(),
+        type: "note",
+        duration: 0,
+        label: "AI notes failed — try Summarize break",
+      });
+    } finally {
+      setGeneratingNotes(false);
+      generatingLock.current = false;
+    }
+  };
 
   // When a locally tracked phase hits zero, complete it and advance focus↔break.
   useEffect(() => {
@@ -145,6 +213,7 @@ export default function StudyApp() {
           duration: focusSeconds,
           label: "Focus complete",
         });
+        breakTranscript.current = [];
         const nextDuration = breakSeconds;
         sendTimerAction("phase", {
           phase: "break",
@@ -166,13 +235,14 @@ export default function StudyApp() {
           }
         }
       } else {
-        notify("Break over", "Starting the next focus block.");
+        notify("Break over", "AI is summarizing your discussion.");
         addLog({
           id: Date.now(),
           type: "phase",
           duration: breakSeconds,
           label: "Break complete",
         });
+        await generateAiNotes(sessionId);
         const nextDuration = focusSeconds;
         sendTimerAction("phase", {
           phase: "focus",
@@ -196,6 +266,7 @@ export default function StudyApp() {
       }
       handlingPhaseEnd.current = false;
     })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     timeLeft,
     isRunning,
@@ -272,6 +343,7 @@ export default function StudyApp() {
         room_id: roomMeta?.id,
         session_id: activeSessionId ?? undefined,
       });
+      revisionNotesThisBreak.current.push(revisionText.trim());
       addLog({
         id: Date.now(),
         type: "note",
@@ -349,7 +421,7 @@ export default function StudyApp() {
       </header>
 
       <div className="flex flex-col lg:flex-row max-w-6xl mx-auto">
-        <div className="flex-1 p-6">
+        <div className="flex-1 p-6 space-y-6">
           <VideoGrid
             localStream={localStream}
             participants={participants}
@@ -358,6 +430,24 @@ export default function StudyApp() {
             setVideoEnabled={setVideoEnabled}
             setAudioEnabled={setAudioEnabled}
           />
+
+          {roomMeta && token && (
+            <div className="grid md:grid-cols-2 gap-4">
+              <AINotesPanel
+                notes={breakNotes}
+                generating={generatingNotes}
+                canGenerate={!!roomMeta}
+                onGenerate={() => generateAiNotes(activeSessionId)}
+                selectedNoteId={selectedBreakNoteId}
+                onSelectNote={setSelectedBreakNoteId}
+              />
+              <NotesChatbot
+                token={token}
+                roomId={roomMeta.id}
+                noteId={selectedBreakNoteId}
+              />
+            </div>
+          )}
         </div>
 
         <div className="w-full lg:w-80 bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 flex flex-col min-h-[28rem]">
@@ -372,7 +462,7 @@ export default function StudyApp() {
                     ? "Focus — cameras optional, stay quiet"
                     : "Focus ready"
                   : isRunning
-                    ? "Break — chat & revise"
+                    ? "Break — chat & revise (AI listens)"
                     : "Break ready"}
               </div>
 
@@ -459,7 +549,11 @@ export default function StudyApp() {
                     setChatInput("");
                   }
                 }}
-                placeholder="Type a message..."
+                placeholder={
+                  phase === "break"
+                    ? "Discuss what you learned…"
+                    : "Type a message..."
+                }
                 className="flex-1 px-3 py-2 rounded bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
               <button
@@ -482,7 +576,8 @@ export default function StudyApp() {
           <div className="bg-white text-slate-900 rounded-2xl p-6 w-full max-w-md space-y-4">
             <h2 className="text-xl font-semibold">What did you study?</h2>
             <p className="text-sm text-slate-600">
-              Capture a quick revision note before the break rolls on.
+              Capture a quick revision note — AI will use these during break
+              summarization.
             </p>
             <textarea
               value={revisionText}

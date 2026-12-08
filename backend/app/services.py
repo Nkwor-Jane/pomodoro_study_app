@@ -224,3 +224,67 @@ def get_progress(db: Session, user_id: int) -> schemas.ProgressOut:
         sessions_this_week=sessions_this_week,
         revision_log_count=revision_count,
     )
+
+
+def create_break_note(
+    db: Session,
+    *,
+    room_id: int,
+    created_by: int,
+    transcript: str,
+    summary: str,
+    action_points: list[str],
+    focus_recommendations: list[str],
+    session_id: Optional[int] = None,
+) -> models.BreakNote:
+    note = models.BreakNote(
+        room_id=room_id,
+        session_id=session_id,
+        created_by=created_by,
+        transcript=transcript,
+        summary=summary,
+        action_points=action_points,
+        focus_recommendations=focus_recommendations,
+    )
+    db.add(note)
+    db.commit()
+    db.refresh(note)
+    return note
+
+
+def list_break_notes(db: Session, room_id: int) -> list[models.BreakNote]:
+    return (
+        db.query(models.BreakNote)
+        .filter(models.BreakNote.room_id == room_id)
+        .order_by(models.BreakNote.created_at.desc())
+        .all()
+    )
+
+
+def get_break_note(db: Session, note_id: int) -> Optional[models.BreakNote]:
+    return db.query(models.BreakNote).filter(models.BreakNote.id == note_id).first()
+
+
+def format_notes_context(notes: list[models.BreakNote]) -> str:
+    if not notes:
+        return "No break notes have been saved for this room yet."
+    blocks: list[str] = []
+    for note in notes:
+        actions = "\n".join(f"- {a}" for a in (note.action_points or []))
+        focus = "\n".join(f"- {f}" for f in (note.focus_recommendations or []))
+        blocks.append(
+            "\n".join(
+                [
+                    f"Note #{note.id} ({note.created_at.isoformat()} UTC)",
+                    f"Summary: {note.summary}",
+                    "Action points:",
+                    actions or "- (none)",
+                    "Focus recommendations:",
+                    focus or "- (none)",
+                    "Transcript excerpt:",
+                    (note.transcript or "")[:1500],
+                ]
+            )
+        )
+    return "\n\n---\n\n".join(blocks)
+

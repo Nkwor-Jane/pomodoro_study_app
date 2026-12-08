@@ -47,6 +47,24 @@ export type StudySession = {
   ended_at?: string | null;
 };
 
+export type BreakNote = {
+  id: number;
+  room_id: number;
+  session_id?: number | null;
+  created_by: number;
+  transcript: string;
+  summary: string;
+  action_points: string[];
+  focus_recommendations: string[];
+  created_at: string;
+  used_fallback?: boolean;
+};
+
+export type NotesChatTurn = {
+  role: "user" | "assistant";
+  content: string;
+};
+
 function authHeaders(token?: string | null): HeadersInit {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -148,6 +166,39 @@ export const api = {
 
   listRevisionLogs: (token: string) =>
     request<RevisionLog[]>("/progress/revision-logs", {}, token),
+
+  generateBreakNotes: (
+    token: string,
+    data: {
+      room_id: number;
+      session_id?: number;
+      transcript: { sender: string; text: string }[];
+      revision_notes?: string[];
+    }
+  ) =>
+    request<BreakNote>(
+      "/ai/break-notes",
+      { method: "POST", body: JSON.stringify(data) },
+      token
+    ),
+
+  listBreakNotes: (token: string, roomId: number) =>
+    request<BreakNote[]>(`/ai/break-notes?room_id=${roomId}`, {}, token),
+
+  askNotesChat: (
+    token: string,
+    data: {
+      room_id: number;
+      question: string;
+      note_id?: number;
+      history?: NotesChatTurn[];
+    }
+  ) =>
+    request<{ answer: string; note_ids: number[] }>(
+      "/ai/chat",
+      { method: "POST", body: JSON.stringify(data) },
+      token
+    ),
 };
 
 export function getWsUrl(roomName: string): string {

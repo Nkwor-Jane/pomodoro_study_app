@@ -10,6 +10,8 @@ A Pomodoro video app for students that combines time management, focus, and peer
 - Revision notes after focus blocks
 - Browser notifications on phase changes
 - Progress + streak tracking
+- AI break notes: meeting summary, action points, focus recommendations
+- AI chatbot that answers questions about saved notes
 - Postgres-ready backend (Supabase) via `DATABASE_URL`
 
 ## Tech stack
@@ -41,6 +43,16 @@ CORS_ORIGINS=http://localhost:5173
 Tables are created automatically on API startup (`Base.metadata.create_all`).
 
 Without `DATABASE_URL`, the API uses local SQLite (`study.db`) for development.
+
+Also set AI credentials (OpenAI-compatible) in the same `.env`:
+
+```env
+OPENAI_API_KEY=sk-...
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=gpt-4o-mini
+```
+
+Without `OPENAI_API_KEY`, break notes still work via a local heuristic fallback; the notes chatbot replies with limited context until a key is added.
 
 ### 2. Backend
 
@@ -89,7 +101,16 @@ App: `http://localhost:5173`
 | POST | `/sessions/{id}/complete` | Complete session |
 | GET | `/progress/me` | Streaks & stats |
 | POST/GET | `/progress/revision-logs` | Save / list revision notes |
+| POST/GET | `/ai/break-notes` | Generate / list AI break notes |
+| POST | `/ai/chat` | Ask the notes chatbot |
 | WS | `/ws/{room}` | Timer, chat, WebRTC signaling |
+
+## AI break flow
+
+1. Focus ends → students jot revision notes and enter break chat
+2. Break chat is captured as a transcript
+3. When the break ends (or someone clicks **Summarize break**), the API produces meeting notes, action points, and focus recommendations
+4. Students can ask the in-room chatbot about those notes before/during the next focus block
 
 ## Flow
 

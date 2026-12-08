@@ -10,6 +10,7 @@ export const useWebRTC = () => {
   const setLocalStream = useStudyStore((s) => s.setLocalStream);
   const setMemberCount = useStudyStore((s) => s.setMemberCount);
   const addMessage = useStudyStore((s) => s.addMessage);
+  const upsertBreakNote = useStudyStore((s) => s.upsertBreakNote);
   const setTimerState = useStudyStore((s) => s.setTimerState);
   const startTimer = useStudyStore((s) => s.startTimer);
   const setPhase = useStudyStore((s) => s.setPhase);
@@ -260,6 +261,12 @@ export const useWebRTC = () => {
             removeParticipant(msg.id);
           }
           break;
+
+        case "ai-notes":
+          if (msg.note && msg.from !== myId.current) {
+            upsertBreakNote(msg.note);
+          }
+          break;
       }
     };
 
@@ -283,6 +290,7 @@ export const useWebRTC = () => {
     setLocalStream,
     setMemberCount,
     addMessage,
+    upsertBreakNote,
     setPhaseConfig,
     setTimerState,
   ]);
@@ -326,5 +334,17 @@ export const useWebRTC = () => {
     [handleTimerAction]
   );
 
-  return { sendChat, sendTimerAction };
+  const sendRoomEvent = useCallback((type: string, payload: Record<string, unknown>) => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type,
+          ...payload,
+          from: myId.current,
+        })
+      );
+    }
+  }, []);
+
+  return { sendChat, sendTimerAction, sendRoomEvent, peerId: myId };
 };

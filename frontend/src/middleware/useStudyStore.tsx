@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { Room } from "../lib/api";
+import type { BreakNote, Room } from "../lib/api";
 
 export type TimerPhase = "focus" | "break";
 
@@ -38,6 +38,8 @@ interface StudyState {
   memberCount: number;
   activeSessionId: number | null;
   showRevisionPrompt: boolean;
+  breakNotes: BreakNote[];
+  selectedBreakNoteId: number | null;
 
   setMemberCount: (count: number) => void;
   setRoom: (room: string | null) => void;
@@ -58,6 +60,9 @@ interface StudyState {
   addMessage: (msg: ChatMessage) => void;
   setActiveSessionId: (id: number | null) => void;
   setShowRevisionPrompt: (show: boolean) => void;
+  setBreakNotes: (notes: BreakNote[]) => void;
+  upsertBreakNote: (note: BreakNote) => void;
+  setSelectedBreakNoteId: (id: number | null) => void;
   resetRoomState: () => void;
 }
 
@@ -80,6 +85,8 @@ export const useStudyStore = create<StudyState>((set) => ({
   memberCount: 1,
   activeSessionId: null,
   showRevisionPrompt: false,
+  breakNotes: [],
+  selectedBreakNoteId: null,
 
   setMemberCount: (count) => set({ memberCount: count }),
   setRoom: (room) => set({ roomName: room }),
@@ -156,6 +163,24 @@ export const useStudyStore = create<StudyState>((set) => ({
 
   setActiveSessionId: (id) => set({ activeSessionId: id }),
   setShowRevisionPrompt: (show) => set({ showRevisionPrompt: show }),
+  setBreakNotes: (notes) =>
+    set({
+      breakNotes: notes,
+      selectedBreakNoteId: notes[0]?.id ?? null,
+    }),
+  upsertBreakNote: (note) =>
+    set((state) => {
+      const without = state.breakNotes.filter((n) => n.id !== note.id);
+      const breakNotes = [note, ...without].sort(
+        (a, b) =>
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+      return {
+        breakNotes,
+        selectedBreakNoteId: note.id,
+      };
+    }),
+  setSelectedBreakNoteId: (id) => set({ selectedBreakNoteId: id }),
 
   resetRoomState: () =>
     set({
@@ -169,5 +194,7 @@ export const useStudyStore = create<StudyState>((set) => ({
       memberCount: 1,
       activeSessionId: null,
       showRevisionPrompt: false,
+      breakNotes: [],
+      selectedBreakNoteId: null,
     }),
 }));
