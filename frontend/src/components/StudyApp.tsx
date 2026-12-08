@@ -144,10 +144,18 @@ export default function StudyApp() {
     generatingLock.current = true;
     setGeneratingNotes(true);
     try {
+      // Prefer break-phase chat; if empty (manual summarize), use recent room chat.
+      const transcript =
+        breakTranscript.current.length > 0
+          ? breakTranscript.current
+          : messages.slice(-40).map((m) => ({
+              sender: m.sender,
+              text: m.text,
+            }));
       const note = await api.generateBreakNotes(token, {
         room_id: roomMeta.id,
         session_id: sessionId ?? undefined,
-        transcript: breakTranscript.current,
+        transcript,
         revision_notes: revisionNotesThisBreak.current,
       });
       upsertBreakNote(note);
