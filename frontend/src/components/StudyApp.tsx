@@ -1,21 +1,19 @@
-// StudyTogetherApp.tsx
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Play,
   Pause,
   Users,
-  Video,
-  VideoOff,
-  Mic,
-  MicOff,
   BookOpen,
   MessageCircle,
+  RotateCcw,
 } from "lucide-react";
+import { useNavigate, useParams } from "react-router-dom";
+import { api } from "../lib/api";
+import { ensureNotificationPermission, notify } from "../lib/notifications";
+import { useAuthStore } from "../middleware/useAuthStore";
 import { useStudyStore } from "../middleware/useStudyStore";
 import { useWebRTC } from "../middleware/useWebRTC";
-import { useParams, useNavigate } from "react-router-dom";
 import VideoGrid from "./VideoGrid";
-
 
 const formatTime = (seconds: number) => {
   const mins = Math.floor(seconds / 60);
@@ -27,6 +25,8 @@ export default function StudyApp() {
   const {
     roomName,
     setRoom,
+    setRoomMeta,
+    roomMeta,
     isRunning,
     timeLeft,
     tick,
@@ -35,19 +35,34 @@ export default function StudyApp() {
     participants,
     messages,
     addLog,
+    phase,
+    focusSeconds,
+    breakSeconds,
+    setPhase,
+    setShowRevisionPrompt,
+    showRevisionPrompt,
+    activeSessionId,
+    setActiveSessionId,
+    resetRoomState,
   } = useStudyStore();
 
   const { sendChat, sendTimerAction } = useWebRTC();
+  const token = useAuthStore((s) => s.token);
   const [chatInput, setChatInput] = useState("");
-  const [roomInput, setRoomInput] = useState("")
   const [videoEnabled, setVideoEnabled] = useState(true);
   const [audioEnabled, setAudioEnabled] = useState(true);
+  const [revisionText, setRevisionText] = useState("");
+  const [savingRevision, setSavingRevision] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
   const { roomName: roomParam } = useParams();
   const navigate = useNavigate();
   const memberCount = useStudyStore((s) => s.memberCount);
+  const handlingPhaseEnd = useRef(false);
 
+  useEffect(() => {
+    ensureNotificationPermission();
+  }, []);
 
-  // Timer ticking
   useEffect(() => {
     if (!isRunning) return;
     const interval = setInterval(() => tick(), 1000);
@@ -55,138 +70,285 @@ export default function StudyApp() {
   }, [isRunning, tick]);
 
   useEffect(() => {
-    if (roomParam && !roomName) {
-      setRoom(roomParam);
-    }
-  }, [roomParam, roomName, setRoom]);
+    if (!roomParam || !token) return;
+    const decoded = decodeURIComponent(roomParam);
+    let cancelled = false;
 
-  // Toggle video track
+    (async () => {
+      try {
+        const room = await api.getRoomByName(token, decoded);
+        if (cancelled) return;
+        setRoomMeta(room);
+        setRoom(room.name);
+        setJoinError(null);
+      } catch (e) {
+        if (!cancelled) {
+          setJoinError(e instanceof Error ? e.message : "Room not found");
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [roomParam, token, setRoom, setRoomMeta]);
+
   useEffect(() => {
     if (localStream) {
       const videoTrack = localStream.getVideoTracks()[0];
-      if (videoTrack) {
-        videoTrack.enabled = videoEnabled;
-      }
+      if (videoTrack) videoTrack.enabled = videoEnabled;
     }
   }, [videoEnabled, localStream]);
 
-  // Toggle audio track
   useEffect(() => {
     if (localStream) {
       const audioTrack = localStream.getAudioTracks()[0];
-      if (audioTrack) {
-        audioTrack.enabled = audioEnabled;
-      }
+      if (audioTrack) audioTrack.enabled = audioEnabled;
     }
   }, [audioEnabled, localStream]);
 
-  // Handle Start/Pause synced across peers
-  const handleStartPause = () => {
+  // When a locally tracked phase hits zero, complete it and advance focus↔break.
+  useEffect(() => {
+    if (
+      timeLeft !== 0 ||
+      isRunning ||
+      handlingPhaseEnd.current ||
+      !roomName ||
+      !activeSessionId
+    ) {
+      return;
+    }
+
+    handlingPhaseEnd.current = true;
+    const finishedPhase = phase;
+    const sessionId = activeSessionId;
+
+    (async () => {
+      if (token) {
+        try {
+          await api.completeSession(token, sessionId, true);
+        } catch (e) {
+          console.error("Failed to complete session", e);
+        }
+      }
+      setActiveSessionId(null);
+
+      if (finishedPhase === "focus") {
+        notify(
+          "Focus complete",
+          "Nice work — take a short break, then note what you studied."
+        );
+        setShowRevisionPrompt(true);
+        addLog({
+          id: Date.now(),
+          type: "phase",
+          duration: focusSeconds,
+          label: "Focus complete",
+        });
+        const nextDuration = breakSeconds;
+        sendTimerAction("phase", {
+          phase: "break",
+          duration: nextDuration,
+          isRunning: true,
+          focusSeconds,
+          breakSeconds,
+        });
+        if (token && roomMeta) {
+          try {
+            const session = await api.startSession(token, {
+              room_id: roomMeta.id,
+              phase: "break",
+              planned_seconds: nextDuration,
+            });
+            setActiveSessionId(session.id);
+          } catch (e) {
+            console.error(e);
+          }
+        }
+      } else {
+        notify("Break over", "Starting the next focus block.");
+        addLog({
+          id: Date.now(),
+          type: "phase",
+          duration: breakSeconds,
+          label: "Break complete",
+        });
+        const nextDuration = focusSeconds;
+        sendTimerAction("phase", {
+          phase: "focus",
+          duration: nextDuration,
+          isRunning: true,
+          focusSeconds,
+          breakSeconds,
+        });
+        if (token && roomMeta) {
+          try {
+            const session = await api.startSession(token, {
+              room_id: roomMeta.id,
+              phase: "focus",
+              planned_seconds: nextDuration,
+            });
+            setActiveSessionId(session.id);
+          } catch (e) {
+            console.error(e);
+          }
+        }
+      }
+      handlingPhaseEnd.current = false;
+    })();
+  }, [
+    timeLeft,
+    isRunning,
+    phase,
+    token,
+    activeSessionId,
+    roomName,
+    roomMeta,
+    focusSeconds,
+    breakSeconds,
+    sendTimerAction,
+    setActiveSessionId,
+    setShowRevisionPrompt,
+    addLog,
+  ]);
+
+  const handleStartPause = async () => {
     if (isRunning) {
-      sendTimerAction("pause", { timeLeft });
-      addLog({ id: Date.now(), type: "break", duration: 25 * 60 - timeLeft });
-    } else {
-      sendTimerAction("start", { duration: timeLeft || 25 * 60 });
-      addLog({ id: Date.now(), type: "study", duration: timeLeft });
+      sendTimerAction("pause", { timeLeft, phase });
+      addLog({
+        id: Date.now(),
+        type: phase === "focus" ? "study" : "break",
+        duration: (phase === "focus" ? focusSeconds : breakSeconds) - timeLeft,
+        label: "Paused",
+      });
+      return;
+    }
+
+    const duration = timeLeft || (phase === "focus" ? focusSeconds : breakSeconds);
+    sendTimerAction("start", {
+      duration,
+      phase,
+      focusSeconds,
+      breakSeconds,
+    });
+    addLog({
+      id: Date.now(),
+      type: phase === "focus" ? "study" : "break",
+      duration,
+      label: "Started",
+    });
+    notify(
+      phase === "focus" ? "Focus started" : "Break started",
+      `${formatTime(duration)} on the clock`
+    );
+
+    if (token && roomMeta && !activeSessionId) {
+      try {
+        const session = await api.startSession(token, {
+          room_id: roomMeta.id,
+          phase,
+          planned_seconds: duration,
+        });
+        setActiveSessionId(session.id);
+      } catch (e) {
+        console.error(e);
+      }
     }
   };
 
-  // Join screen
-  if (!roomName) {
+  const handleReset = () => {
+    sendTimerAction("reset", { focusSeconds, breakSeconds });
+    setActiveSessionId(null);
+    setShowRevisionPrompt(false);
+    setPhase("focus", focusSeconds, false);
+  };
+
+  const saveRevision = async () => {
+    if (!token || !revisionText.trim()) return;
+    setSavingRevision(true);
+    try {
+      await api.createRevisionLog(token, {
+        content: revisionText.trim(),
+        room_id: roomMeta?.id,
+        session_id: activeSessionId ?? undefined,
+      });
+      addLog({
+        id: Date.now(),
+        type: "note",
+        duration: 0,
+        label: revisionText.trim().slice(0, 80),
+      });
+      setRevisionText("");
+      setShowRevisionPrompt(false);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setSavingRevision(false);
+    }
+  };
+
+  if (joinError) {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex items-center justify-center p-4">
-        <div className="bg-white rounded-2xl shadow-xl p-8 max-w-md w-full">
-          <div className="text-center mb-8">
-            <div className="bg-indigo-100 w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4">
-              <BookOpen className="w-8 h-8 text-indigo-600" />
-            </div>
-            <h1 className="text-2xl font-bold text-gray-800 mb-2">
-              StudyTogether
-            </h1>
-            <p className="text-gray-600">
-              Focus better with friends using Pomodoro technique
-            </p>
-          </div>
-
-          <div className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-2">
-                Join Study Room
-              </label>
-              <input
-                type="text"
-                value={roomInput}
-                onChange={(e) => setRoomInput(e.target.value)}
-                onKeyPress={(e) => {
-                  if (e.key === 'Enter' && roomInput.trim()) {
-                    navigate(`/room/${roomInput}`);
-                  }
-                }}
-                placeholder="Enter room name (e.g., Math Study Group)"
-                className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-              />
-            </div>
-
-            <button
-              onClick={() => {
-                if (!roomInput.trim()) return;
-                navigate(`/room/${roomInput}`);
-              }}
-              disabled={!roomInput.trim()}
-              className="w-full bg-indigo-600 text-white py-3 px-4 rounded-lg hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed transition-colors font-medium"
-            >
-              Join Room
-            </button>
-
-            <div className="text-center text-sm text-gray-500">
-              Or create a new room with any name
-            </div>
-          </div>
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
+        <div className="bg-white rounded-2xl border border-slate-200 p-6 max-w-md w-full text-center space-y-4">
+          <h1 className="text-xl font-semibold text-slate-900">Can’t join room</h1>
+          <p className="text-sm text-slate-600">{joinError}</p>
+          <button
+            onClick={() => navigate("/")}
+            className="w-full bg-[#1f4b99] text-white py-2.5 rounded-xl"
+          >
+            Back to dashboard
+          </button>
         </div>
       </div>
     );
   }
 
-  // Study room
+  if (!roomName) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center text-slate-600">
+        Joining room…
+      </div>
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-gray-900 text-white">
-      {/* Header */}
-      <header className="bg-gray-800 border-b border-gray-700 p-4">
+    <div className="min-h-screen bg-slate-950 text-white">
+      <header className="bg-slate-900 border-b border-slate-800 p-4">
         <div className="flex items-center justify-between max-w-6xl mx-auto">
           <div className="flex items-center space-x-3">
-            <BookOpen className="w-6 h-6 text-indigo-400" />
+            <BookOpen className="w-6 h-6 text-sky-400" />
             <h1 className="text-xl font-semibold">{roomName}</h1>
-            <div className="flex items-center space-x-1 text-sm text-gray-400">
+            <div className="flex items-center space-x-1 text-sm text-slate-400">
               <Users className="w-4 h-4" />
-              <span>{memberCount} {memberCount === 1 ? 'member' : 'members'}</span>
+              <span>
+                {memberCount} {memberCount === 1 ? "member" : "members"}
+              </span>
             </div>
-
             <button
               onClick={() => {
-                const link = `${window.location.origin}/room/${roomName}`;
+                const link = `${window.location.origin}/room/${encodeURIComponent(roomName)}`;
                 navigator.clipboard.writeText(link);
-                alert(`Room link copied:\n${link}`);
               }}
-              className="ml-4 text-xs text-indigo-400 hover:text-indigo-200"
+              className="ml-4 text-xs text-sky-400 hover:text-sky-200"
             >
-              Copy Invite Link
+              Copy invite link
             </button>
           </div>
 
           <button
             onClick={() => {
-              setRoom(null);
-              navigate('/');
+              resetRoomState();
+              navigate("/");
             }}
-            className="text-gray-400 hover:text-white transition-colors"
+            className="text-slate-400 hover:text-white transition-colors"
           >
-            Leave Room
+            Leave room
           </button>
         </div>
       </header>
 
-      <div className="flex max-w-6xl mx-auto">
-        {/* Video Grid */}
+      <div className="flex flex-col lg:flex-row max-w-6xl mx-auto">
         <div className="flex-1 p-6">
           <VideoGrid
             localStream={localStream}
@@ -198,80 +360,91 @@ export default function StudyApp() {
           />
         </div>
 
-
-        {/* Sidebar */}
-        <div className="w-80 bg-gray-800 border-l border-gray-700 flex flex-col">
-          {/* Timer */}
-          <div className="p-6 border-b border-gray-700">
+        <div className="w-full lg:w-80 bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 flex flex-col min-h-[28rem]">
+          <div className="p-6 border-b border-slate-800">
             <div className="text-center">
-              <div className="text-6xl font-mono font-bold mb-4 text-indigo-400">
+              <div className="text-6xl font-mono font-bold mb-3 text-sky-400">
                 {formatTime(timeLeft)}
               </div>
-
-              <div className="text-sm font-medium mb-4 text-indigo-400">
-                {isRunning
-                  ? "📚 Focus Time - Study Mode"
-                  : "⏸ Paused / Break"}
+              <div className="text-sm font-medium mb-4 text-sky-300">
+                {phase === "focus"
+                  ? isRunning
+                    ? "Focus — cameras optional, stay quiet"
+                    : "Focus ready"
+                  : isRunning
+                    ? "Break — chat & revise"
+                    : "Break ready"}
               </div>
 
-              <button
-                onClick={handleStartPause}
-                className={`w-full py-3 px-4 rounded-lg font-medium transition-colors ${
-                  isRunning
-                    ? "bg-red-600 hover:bg-red-700"
-                    : "bg-indigo-600 hover:bg-indigo-700"
-                }`}
-              >
-                {isRunning ? (
-                  <>
-                    <Pause className="w-4 h-4 inline mr-2" />
-                    Pause Timer
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-4 h-4 inline mr-2" />
-                    Start Timer
-                  </>
-                )}
-              </button>
+              <div className="flex gap-2">
+                <button
+                  onClick={handleStartPause}
+                  className={`flex-1 py-3 px-4 rounded-lg font-medium transition-colors ${
+                    isRunning
+                      ? "bg-rose-600 hover:bg-rose-700"
+                      : "bg-sky-600 hover:bg-sky-700"
+                  }`}
+                >
+                  {isRunning ? (
+                    <>
+                      <Pause className="w-4 h-4 inline mr-2" />
+                      Pause
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-4 h-4 inline mr-2" />
+                      Start
+                    </>
+                  )}
+                </button>
+                <button
+                  onClick={handleReset}
+                  className="px-3 rounded-lg bg-slate-700 hover:bg-slate-600"
+                  title="Reset to focus"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
+              </div>
             </div>
           </div>
 
-          {/* Logs */}
-          <div className="p-6 border-b border-gray-700">
+          <div className="p-6 border-b border-slate-800">
             <h3 className="flex items-center text-lg font-semibold mb-4">
               <MessageCircle className="w-5 h-5 mr-2" />
-              Activity Log
+              Activity
             </h3>
             <div className="space-y-3 max-h-40 overflow-y-auto">
               {logs.length === 0 ? (
-                <p className="text-sm text-gray-500">No activity yet</p>
+                <p className="text-sm text-slate-500">No activity yet</p>
               ) : (
-                logs.map((log) => (
-                  <div key={log.id} className="bg-gray-700 rounded-lg p-3">
-                    <div className="text-xs text-gray-400 mb-1">
-                      {new Date(log.id).toLocaleTimeString()}
+                logs
+                  .slice()
+                  .reverse()
+                  .map((log) => (
+                    <div key={log.id} className="bg-slate-800 rounded-lg p-3">
+                      <div className="text-xs text-slate-400 mb-1">
+                        {new Date(log.id).toLocaleTimeString()}
+                      </div>
+                      <div className="text-sm">
+                        {log.label || log.type}
+                        {log.duration > 0 ? ` · ${log.duration}s` : ""}
+                      </div>
                     </div>
-                    <div className="text-sm">
-                      {log.type} - {log.duration}s
-                    </div>
-                  </div>
-                ))
+                  ))
               )}
             </div>
           </div>
 
-          {/* Chat */}
           <div className="p-6 flex-1 flex flex-col">
             <h3 className="font-semibold mb-2">Chat</h3>
-            <div className="space-y-2 flex-1 overflow-y-auto mb-2">
+            <div className="space-y-2 flex-1 overflow-y-auto mb-2 max-h-48">
               {messages.length === 0 ? (
-                <p className="text-sm text-gray-500">No messages yet</p>
+                <p className="text-sm text-slate-500">No messages yet</p>
               ) : (
                 messages.map((msg) => (
-                  <div key={msg.id} className="text-sm bg-gray-700 rounded p-2">
-                    <span className="font-medium text-indigo-400">{msg.sender}: </span>
-                    <span className="text-gray-200">{msg.text}</span>
+                  <div key={msg.id} className="text-sm bg-slate-800 rounded p-2">
+                    <span className="font-medium text-sky-400">{msg.sender}: </span>
+                    <span className="text-slate-200">{msg.text}</span>
                   </div>
                 ))
               )}
@@ -280,14 +453,14 @@ export default function StudyApp() {
               <input
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
-                onKeyPress={(e) => {
-                  if (e.key === 'Enter' && chatInput.trim()) {
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && chatInput.trim()) {
                     sendChat(chatInput);
                     setChatInput("");
                   }
                 }}
                 placeholder="Type a message..."
-                className="flex-1 px-3 py-2 rounded bg-gray-700 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="flex-1 px-3 py-2 rounded bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
               <button
                 onClick={() => {
@@ -295,7 +468,7 @@ export default function StudyApp() {
                   sendChat(chatInput);
                   setChatInput("");
                 }}
-                className="bg-indigo-600 px-3 py-2 rounded text-sm hover:bg-indigo-700 transition-colors"
+                className="bg-sky-600 px-3 py-2 rounded text-sm hover:bg-sky-700 transition-colors"
               >
                 Send
               </button>
@@ -303,6 +476,39 @@ export default function StudyApp() {
           </div>
         </div>
       </div>
+
+      {showRevisionPrompt && (
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
+          <div className="bg-white text-slate-900 rounded-2xl p-6 w-full max-w-md space-y-4">
+            <h2 className="text-xl font-semibold">What did you study?</h2>
+            <p className="text-sm text-slate-600">
+              Capture a quick revision note before the break rolls on.
+            </p>
+            <textarea
+              value={revisionText}
+              onChange={(e) => setRevisionText(e.target.value)}
+              rows={4}
+              className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm"
+              placeholder="e.g. Finished chapter 4 practice problems on derivatives"
+            />
+            <div className="flex gap-2 justify-end">
+              <button
+                onClick={() => setShowRevisionPrompt(false)}
+                className="px-4 py-2 text-sm text-slate-600"
+              >
+                Skip
+              </button>
+              <button
+                onClick={saveRevision}
+                disabled={savingRevision || !revisionText.trim()}
+                className="px-4 py-2 rounded-xl bg-[#1f4b99] text-white text-sm disabled:opacity-50"
+              >
+                {savingRevision ? "Saving…" : "Save note"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

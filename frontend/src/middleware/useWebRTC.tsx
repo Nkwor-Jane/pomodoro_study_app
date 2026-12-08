@@ -1,98 +1,208 @@
-import { useEffect, useRef } from "react";
-import { useStudyStore } from "./useStudyStore";
+import { useCallback, useEffect, useRef } from "react";
+import { getWsUrl } from "../lib/api";
+import { useAuthStore } from "./useAuthStore";
+import { useStudyStore, type TimerPhase } from "./useStudyStore";
 
 export const useWebRTC = () => {
-  const { 
-    roomName, 
-    addParticipant, 
-    removeParticipant,
-    setLocalStream, 
-    setMemberCount, 
-    addMessage,
-    setTimerState,
-    startTimer,
-    isRunning,
-    timeLeft
-  } = useStudyStore();
-  
+  const roomName = useStudyStore((s) => s.roomName);
+  const addParticipant = useStudyStore((s) => s.addParticipant);
+  const removeParticipant = useStudyStore((s) => s.removeParticipant);
+  const setLocalStream = useStudyStore((s) => s.setLocalStream);
+  const setMemberCount = useStudyStore((s) => s.setMemberCount);
+  const addMessage = useStudyStore((s) => s.addMessage);
+  const setTimerState = useStudyStore((s) => s.setTimerState);
+  const startTimer = useStudyStore((s) => s.startTimer);
+  const setPhase = useStudyStore((s) => s.setPhase);
+  const setPhaseConfig = useStudyStore((s) => s.setPhaseConfig);
+  const focusSeconds = useStudyStore((s) => s.focusSeconds);
+  const breakSeconds = useStudyStore((s) => s.breakSeconds);
+
+  const username = useAuthStore((s) => s.user?.username) || "Anonymous";
+
   const wsRef = useRef<WebSocket | null>(null);
   const peers = useRef<{ [id: string]: RTCPeerConnection }>({});
   const localStream = useRef<MediaStream | null>(null);
   const myId = useRef<string>(Math.random().toString(36).substr(2, 9));
   const hasJoined = useRef(false);
+  const focusSecondsRef = useRef(focusSeconds);
+  const breakSecondsRef = useRef(breakSeconds);
+  const usernameRef = useRef(username);
+  focusSecondsRef.current = focusSeconds;
+  breakSecondsRef.current = breakSeconds;
+  usernameRef.current = username;
+
+  const handleTimerAction = useCallback(
+    (action: string, data: Record<string, unknown> = {}) => {
+      const focus = focusSecondsRef.current;
+      const brk = breakSecondsRef.current;
+      switch (action) {
+        case "start":
+          if (data.phase) {
+            setPhase(
+              data.phase as TimerPhase,
+              (data.duration as number) || focus,
+              true
+            );
+          } else {
+            startTimer((data.duration as number) || focus);
+          }
+          break;
+        case "pause":
+          setTimerState(
+            false,
+            (data.timeLeft as number) || 0,
+            data.phase as TimerPhase | undefined
+          );
+          break;
+        case "resume":
+          setTimerState(
+            true,
+            (data.timeLeft as number) || 0,
+            data.phase as TimerPhase | undefined
+          );
+          break;
+        case "reset":
+          setPhase("focus", (data.focusSeconds as number) || focus, false);
+          setPhaseConfig(
+            (data.focusSeconds as number) || focus,
+            (data.breakSeconds as number) || brk
+          );
+          break;
+        case "phase":
+          setPhase(
+            (data.phase as TimerPhase) || "focus",
+            (data.duration as number) ||
+              (data.timeLeft as number) ||
+              focus,
+            data.isRunning !== false
+          );
+          break;
+      }
+    },
+    [setPhase, setPhaseConfig, setTimerState, startTimer]
+  );
+
+  const handleTimerActionRef = useRef(handleTimerAction);
+  handleTimerActionRef.current = handleTimerAction;
 
   useEffect(() => {
     if (!roomName) return;
 
-    const ws = new WebSocket(`ws://localhost:8000/ws/${roomName}`);
+    const ws = new WebSocket(getWsUrl(roomName));
     wsRef.current = ws;
 
-    // Get media
+    const createPeer = (peerId: string) => {
+      const pc = new RTCPeerConnection({
+        iceServers: [
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun1.l.google.com:19302" },
+        ],
+      });
+
+      peers.current[peerId] = pc;
+
+      if (localStream.current) {
+        localStream.current.getTracks().forEach((track) => {
+          pc.addTrack(track, localStream.current!);
+        });
+      }
+
+      pc.ontrack = (event) => {
+        addParticipant(peerId, event.streams[0]);
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          ws.send(
+            JSON.stringify({
+              type: "candidate",
+              candidate: event.candidate,
+              from: myId.current,
+              to: peerId,
+            })
+          );
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (
+          pc.connectionState === "failed" ||
+          pc.connectionState === "disconnected"
+        ) {
+          removeParticipant(peerId);
+        }
+      };
+
+      return pc;
+    };
+
     navigator.mediaDevices
       .getUserMedia({ video: true, audio: true })
       .then((stream) => {
         localStream.current = stream;
         setLocalStream(stream);
-        console.log("Local stream acquired");
       })
       .catch((err) => console.error("Media error:", err));
 
-    // Handle WebSocket messages
     ws.onopen = () => {
-      console.log("WebSocket connected");
-      // Announce yourself to the room
       if (!hasJoined.current) {
-        ws.send(JSON.stringify({ 
-          type: "join", 
-          id: myId.current 
-        }));
+        ws.send(
+          JSON.stringify({
+            type: "join",
+            id: myId.current,
+            username: usernameRef.current,
+            focusSeconds: focusSecondsRef.current,
+            breakSeconds: breakSecondsRef.current,
+          })
+        );
         hasJoined.current = true;
       }
     };
 
     ws.onmessage = async (event) => {
       const msg = JSON.parse(event.data);
-      console.log("Received message:", msg.type, msg);
 
       switch (msg.type) {
         case "new-peer":
-          // When a new peer joins, create an offer
           if (msg.id !== myId.current && localStream.current) {
-            console.log("New peer detected, creating offer:", msg.id);
-            const pc = createPeer(msg.id, ws);
+            const pc = createPeer(msg.id);
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
-            ws.send(JSON.stringify({ 
-              type: "offer", 
-              offer, 
-              from: myId.current, 
-              to: msg.id 
-            }));
+            ws.send(
+              JSON.stringify({
+                type: "offer",
+                offer,
+                from: myId.current,
+                to: msg.id,
+              })
+            );
           }
           break;
 
         case "offer":
           if (msg.to === myId.current || !msg.to) {
-            console.log("Received offer from:", msg.from);
-            const pc = createPeer(msg.from, ws);
+            const pc = createPeer(msg.from);
             await pc.setRemoteDescription(new RTCSessionDescription(msg.offer));
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
-            ws.send(JSON.stringify({ 
-              type: "answer", 
-              answer, 
-              from: myId.current, 
-              to: msg.from 
-            }));
+            ws.send(
+              JSON.stringify({
+                type: "answer",
+                answer,
+                from: myId.current,
+                to: msg.from,
+              })
+            );
           }
           break;
 
         case "answer":
           if (msg.to === myId.current) {
-            console.log("Received answer from:", msg.from);
             const pc = peers.current[msg.from];
             if (pc) {
-              await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
+              await pc.setRemoteDescription(
+                new RTCSessionDescription(msg.answer)
+              );
             }
           }
           break;
@@ -107,41 +217,43 @@ export const useWebRTC = () => {
           break;
 
         case "members":
-          console.log("Member count updated:", msg.count);
           setMemberCount(msg.count);
           break;
 
         case "chat":
-          // Only add if it's not from me
           if (msg.from !== myId.current) {
-            console.log("Chat message received:", msg);
-            addMessage({ 
+            addMessage({
               id: Date.now() + Math.random(),
-              sender: msg.sender || "Anonymous", 
+              sender: msg.sender || "Anonymous",
               text: msg.text,
-              timestamp: Date.now()
+              timestamp: Date.now(),
             });
           }
           break;
 
         case "timer":
-          console.log("Timer action received:", msg.action, msg.data);
-          // Only apply if it's from someone else (avoid double application)
           if (msg.from !== myId.current) {
-            handleTimerAction(msg.action, msg.data);
+            handleTimerActionRef.current(msg.action, msg.data || {});
           }
           break;
 
         case "timer-sync":
-          // Sync timer state when joining
-          console.log("Timer sync received:", msg.data);
           if (msg.data) {
-            setTimerState(msg.data.isRunning, msg.data.timeLeft);
+            if (msg.data.focusSeconds || msg.data.breakSeconds) {
+              setPhaseConfig(
+                msg.data.focusSeconds || focusSecondsRef.current,
+                msg.data.breakSeconds || breakSecondsRef.current
+              );
+            }
+            setTimerState(
+              !!msg.data.isRunning,
+              msg.data.timeLeft ?? focusSecondsRef.current,
+              (msg.data.phase as TimerPhase) || "focus"
+            );
           }
           break;
 
         case "peer-left":
-          console.log("Peer left:", msg.id);
           if (peers.current[msg.id]) {
             peers.current[msg.id].close();
             delete peers.current[msg.id];
@@ -151,131 +263,68 @@ export const useWebRTC = () => {
       }
     };
 
-    ws.onerror = (error) => {
-      console.error("WebSocket error:", error);
-    };
-
+    ws.onerror = (error) => console.error("WebSocket error:", error);
     ws.onclose = () => {
-      console.log("WebSocket closed");
       hasJoined.current = false;
     };
 
     return () => {
-      // Cleanup
-      Object.values(peers.current).forEach(pc => pc.close());
+      Object.values(peers.current).forEach((pc) => pc.close());
       peers.current = {};
-      localStream.current?.getTracks().forEach(track => track.stop());
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.close();
-      }
+      localStream.current?.getTracks().forEach((track) => track.stop());
+      setLocalStream(null);
+      if (ws.readyState === WebSocket.OPEN) ws.close();
       hasJoined.current = false;
     };
-  }, [roomName]);
+  }, [
+    roomName,
+    addParticipant,
+    removeParticipant,
+    setLocalStream,
+    setMemberCount,
+    addMessage,
+    setPhaseConfig,
+    setTimerState,
+  ]);
 
-  const createPeer = (peerId: string, ws: WebSocket) => {
-    console.log("Creating peer connection for:", peerId);
-    
-    const pc = new RTCPeerConnection({
-      iceServers: [
-        { urls: "stun:stun.l.google.com:19302" },
-        { urls: "stun:stun1.l.google.com:19302" }
-      ],
-    });
-
-    peers.current[peerId] = pc;
-
-    // Add local tracks
-    if (localStream.current) {
-      localStream.current.getTracks().forEach((track) => {
-        console.log("Adding track:", track.kind);
-        pc.addTrack(track, localStream.current!);
-      });
-    }
-
-    // Handle incoming tracks
-    pc.ontrack = (event) => {
-      console.log("Received remote track:", event.streams[0].id);
-      addParticipant(peerId, event.streams[0]);
-    };
-
-    // Handle ICE candidates
-    pc.onicecandidate = (event) => {
-      if (event.candidate) {
-        ws.send(
+  const sendChat = useCallback(
+    (text: string) => {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
           JSON.stringify({
-            type: "candidate",
-            candidate: event.candidate,
+            type: "chat",
+            text,
+            sender: usernameRef.current,
             from: myId.current,
-            to: peerId,
+          })
+        );
+        addMessage({
+          id: Date.now(),
+          sender: "You",
+          text,
+          timestamp: Date.now(),
+        });
+      }
+    },
+    [addMessage]
+  );
+
+  const sendTimerAction = useCallback(
+    (action: string, data: Record<string, unknown>) => {
+      handleTimerAction(action, data);
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: "timer",
+            action,
+            data,
+            from: myId.current,
           })
         );
       }
-    };
-
-    // Connection state logging
-    pc.onconnectionstatechange = () => {
-      console.log("Connection state:", peerId, pc.connectionState);
-      if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
-        removeParticipant(peerId);
-      }
-    };
-
-    return pc;
-  };
-
-  const handleTimerAction = (action: string, data: any) => {
-    console.log("Handling timer action:", action, data);
-    switch (action) {
-      case "start":
-        startTimer(data.duration || 25 * 60);
-        break;
-      case "pause":
-        setTimerState(false, data.timeLeft || 0);
-        break;
-      case "resume":
-        setTimerState(true, data.timeLeft || 0);
-        break;
-      case "reset":
-        setTimerState(false, 25 * 60);
-        break;
-    }
-  };
-
-  // send chat
-  const sendChat = (text: string) => {
-    console.log("Sending chat:", text);
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ 
-        type: "chat", 
-        text, 
-        sender: "Me",
-        from: myId.current
-      }));
-      // Also add to local state
-      addMessage({
-        id: Date.now(),
-        sender: "Me",
-        text,
-        timestamp: Date.now()
-      });
-    }
-  };
-
-  // send timer actions
-  const sendTimerAction = (action: string, data: any) => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      // Apply locally immediately for responsiveness
-      handleTimerAction(action, data);
-      
-      // Then broadcast to others
-      wsRef.current.send(JSON.stringify({ 
-        type: "timer", 
-        action, 
-        data,
-        from: myId.current
-      }));
-    }
-  };
+    },
+    [handleTimerAction]
+  );
 
   return { sendChat, sendTimerAction };
 };

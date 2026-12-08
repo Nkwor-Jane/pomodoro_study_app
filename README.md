@@ -1,114 +1,100 @@
-# 📚 StudyTogether Pomodoro
+# StudyTogether Pomodoro
 
-A Pomodoro video app for students that combines time management, focus, and peer accountability.  
+A Pomodoro video app for students that combines time management, focus, and peer accountability.
 
-## 🔧 App Concept
+## What's included
 
-**StudyTogether Pomodoro**  
-**Goal:** Help students stay focused by studying together using Pomodoro timers, live video, and structured breaks.
+- Email/password auth (JWT)
+- Dashboard to create/list/join rooms with custom focus/break lengths
+- Live WebRTC video/audio, chat, and synced Pomodoro timer (focus ↔ break)
+- Revision notes after focus blocks
+- Browser notifications on phase changes
+- Progress + streak tracking
+- Postgres-ready backend (Supabase) via `DATABASE_URL`
 
-## 🎯 Core Features
+## Tech stack
 
-### 1. User Authentication
+- **Frontend:** React + TypeScript, Zustand, Tailwind CSS, Vite
+- **Backend:** FastAPI, SQLAlchemy, WebSockets
+- **Database:** Supabase Postgres (SQLite fallback if `DATABASE_URL` is unset)
+- **Video:** WebRTC (STUN)
 
-- Sign up/log in (Google or email/password)  
-- Optional: School email verification  
+## Setup
 
-### 2. Dashboard
+### 1. Database (Supabase)
 
-- Join a Pomodoro room  
-- See ongoing rooms or create your own  
-- Timer settings (Default: 25 min focus, 5 min break)  
+1. Create a Supabase project.
+2. Copy the Postgres URI from **Project Settings → Database**.
+3. In `backend/`, copy the env example and fill it in:
 
-### 3. Pomodoro Room (Core Study Session)
+```bash
+cd backend
+cp .env.example .env
+```
 
-- Live video/audio chat (optional toggle per user)  
-- Synchronized Pomodoro timer  
-- Visual indicator of who’s in the room  
-- **Focus Period:** Everyone works quietly  
-- **Break Period:** Chat/review phase; users can discuss or write what they learned  
+```env
+DATABASE_URL=postgresql://postgres.YOUR_REF:YOUR_PASSWORD@aws-0-YOUR_REGION.pooler.supabase.com:6543/postgres
+JWT_SECRET=a-long-random-secret
+CORS_ORIGINS=http://localhost:5173
+```
 
-### 4. Revision Logs
+Tables are created automatically on API startup (`Base.metadata.create_all`).
 
-- At the end of each session, prompt users: *“What did you study?”*  
-- Save logs for reflection  
+Without `DATABASE_URL`, the API uses local SQLite (`study.db`) for development.
 
-### 5. Notifications
+### 2. Backend
 
-- Timer start/end  
-- *“Time to revise”* or *“Session ended”* alerts  
+```bash
+cd backend
+python3 -m venv venv
+source venv/bin/activate   # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --app-dir .
+```
 
-### 6. Progress Tracking
+Or from `backend/`:
 
-- Total Pomodoro sessions completed  
-- Stats: Daily/weekly streaks  
+```bash
+uvicorn app.main:app --reload
+```
 
-## 💻 Tech Stack (Recommended)
+API: `http://localhost:8000`  
+Docs: `http://localhost:8000/docs`
 
-### 🔹 Frontend (React)
+### 3. Frontend
 
-- React + TypeScript  
-- State management: Zustand  
-- Styling: TailwindCSS  
+```bash
+cd frontend
+cp .env.example .env
+npm install
+npm run dev
+```
 
-### 🔹 Backend (FastAPI)
+```env
+VITE_API_URL=http://localhost:8000
+VITE_WS_URL=ws://localhost:8000
+```
 
-- WebSocket for real-time timer sync  
-- REST API for user, room, and session management  
+App: `http://localhost:5173`
 
-### 🔹 Video Streaming
+## Main API routes
 
-- WebRTC for peer-to-peer video
-  
-### 🔹 Database
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/auth/register` | Create account |
+| POST | `/auth/login` | Login |
+| GET | `/auth/me` | Current user |
+| GET/POST | `/rooms/` | List / create rooms |
+| POST | `/sessions/` | Start focus/break session |
+| POST | `/sessions/{id}/complete` | Complete session |
+| GET | `/progress/me` | Streaks & stats |
+| POST/GET | `/progress/revision-logs` | Save / list revision notes |
+| WS | `/ws/{room}` | Timer, chat, WebRTC signaling |
 
-- PostgreSQL (Room, user, logs, sessions)  
-- ORM: SQLAlchemy or Tortoise ORM  
+## Flow
 
-## 🧠 Flow Example
-
-1. User creates a class → Others joins **“Math Revision Room”**  
-2. Everyone sees a 25-min timer counting down  
-3. Timer ends → 5-min break with video/audio on   
-4. Logs saved, next Pomodoro starts  
-
-## 📖 Usage
-
-### 🔧 Backend Setup (FastAPI)
-
-1. **Clone the repo:**
-
-   ```bash
-   git clone https://github.com/Nkwor-Jane/pomodoro_study_app.git
-   cd pomodoro_study_app
-
-2. **Navigate to backend directory**
-
-    ```bash
-    cd backend
-
-
-3. **Create a virtual environment:**
-
-    ```bash
-    python -m venv venv
-    source venv/bin/activate  # or venv\Scripts\activate on Windows
-
-4. **Install dependencies:**
-
-   ```bash
-   pip install -r requirements.txt
-
-5. **Run the server:**
-
-    ```bash
-    uvicorn main:app --reload
-    
-6. **API Endpoint:**
-
-    ```bash
-    POST http://localhost:8000/
-
-## 🤝 Contributing
-
-Contributions and suggestions are welcome
+1. Register / sign in
+2. Create or join a room from the dashboard
+3. Start the timer — peers stay in sync
+4. When focus ends, log what you studied; break begins
+5. Track streaks and notes under **Progress**

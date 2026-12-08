@@ -1,15 +1,19 @@
-// middleware/useStudyStore.tsx
 import { create } from "zustand";
+import type { Room } from "../lib/api";
+
+export type TimerPhase = "focus" | "break";
 
 interface LogEntry {
   id: number;
-  type: "study" | "break";
+  type: "study" | "break" | "phase" | "note";
   duration: number;
+  label?: string;
 }
 
 interface Participant {
   id: string;
   stream: MediaStream;
+  username?: string;
 }
 
 interface ChatMessage {
@@ -21,98 +25,149 @@ interface ChatMessage {
 
 interface StudyState {
   roomName: string | null;
+  roomMeta: Room | null;
   isRunning: boolean;
   timeLeft: number;
+  phase: TimerPhase;
+  focusSeconds: number;
+  breakSeconds: number;
   logs: LogEntry[];
   participants: Participant[];
   localStream: MediaStream | null;
   messages: ChatMessage[];
   memberCount: number;
-  setmberCount: (count: number) => void;
+  activeSessionId: number | null;
+  showRevisionPrompt: boolean;
 
-  // actions
+  setMemberCount: (count: number) => void;
   setRoom: (room: string | null) => void;
+  setRoomMeta: (room: Room | null) => void;
   startTimer: (duration: number) => void;
   tick: () => void;
   addLog: (entry: LogEntry) => void;
-  setTimerState: (running: boolean, timeLeft: number) => void;
-
-  setLocalStream: (stream: MediaStream) => void;
-  addParticipant: (id: string, stream: MediaStream) => void;
+  setTimerState: (
+    running: boolean,
+    timeLeft: number,
+    phase?: TimerPhase
+  ) => void;
+  setPhaseConfig: (focusSeconds: number, breakSeconds: number) => void;
+  setPhase: (phase: TimerPhase, duration: number, running?: boolean) => void;
+  setLocalStream: (stream: MediaStream | null) => void;
+  addParticipant: (id: string, stream: MediaStream, username?: string) => void;
   removeParticipant: (id: string) => void;
-
   addMessage: (msg: ChatMessage) => void;
+  setActiveSessionId: (id: number | null) => void;
+  setShowRevisionPrompt: (show: boolean) => void;
+  resetRoomState: () => void;
 }
+
+const initialTimer = {
+  isRunning: false,
+  timeLeft: 25 * 60,
+  phase: "focus" as TimerPhase,
+  focusSeconds: 25 * 60,
+  breakSeconds: 5 * 60,
+};
 
 export const useStudyStore = create<StudyState>((set) => ({
   roomName: null,
-  isRunning: false,
-  timeLeft: 25 * 60,
+  roomMeta: null,
+  ...initialTimer,
   logs: [],
   participants: [],
   localStream: null,
   messages: [],
-  memberCount: 1, // starts with yourself
-  // getMemberCount: () => get().participants.length + 1,
+  memberCount: 1,
+  activeSessionId: null,
+  showRevisionPrompt: false,
+
   setMemberCount: (count) => set({ memberCount: count }),
   setRoom: (room) => set({ roomName: room }),
+  setRoomMeta: (room) =>
+    set({
+      roomMeta: room,
+      focusSeconds: room ? room.focus_minutes * 60 : 25 * 60,
+      breakSeconds: room ? room.break_minutes * 60 : 5 * 60,
+      timeLeft: room ? room.focus_minutes * 60 : 25 * 60,
+      phase: "focus",
+      isRunning: false,
+    }),
 
-  startTimer: (duration) =>
-    set({ isRunning: true, timeLeft: duration }),
+  startTimer: (duration) => set({ isRunning: true, timeLeft: duration }),
 
   tick: () =>
-    set((state) => ({
-      timeLeft: state.timeLeft > 0 ? state.timeLeft - 1 : 0,
-      isRunning: state.timeLeft > 1,
-    })),
+    set((state) => {
+      if (!state.isRunning || state.timeLeft <= 0) {
+        return { isRunning: false, timeLeft: 0 };
+      }
+      const next = state.timeLeft - 1;
+      return {
+        timeLeft: next,
+        isRunning: next > 0,
+      };
+    }),
 
   addLog: (entry) =>
-  set((state) => {
-    const updatedLogs = [...state.logs, entry];
-    console.log("LOGS:", updatedLogs);
-    return { logs: updatedLogs };
-  }),
+    set((state) => ({ logs: [...state.logs, entry] })),
 
-    
-  setTimerState: (running, timeLeft) =>
-    set(() => ({ isRunning: running, timeLeft })),
+  setTimerState: (running, timeLeft, phase) =>
+    set({
+      isRunning: running,
+      timeLeft,
+      ...(phase ? { phase } : {}),
+    }),
+
+  setPhaseConfig: (focusSeconds, breakSeconds) =>
+    set({ focusSeconds, breakSeconds }),
+
+  setPhase: (phase, duration, running = true) =>
+    set({ phase, timeLeft: duration, isRunning: running }),
 
   setLocalStream: (stream) => set({ localStream: stream }),
 
-  // addParticipant: (id, stream) =>
-  //   set((state) => ({
-  //     participants: [...state.participants, { id, stream }],
-  //   })),
-
-  // removeParticipant: (id) =>
-  //   set((state) => ({
-  //     participants: state.participants.filter((p) => p.id !== id),
-  //   })),
-  addParticipant: (id, stream) =>
+  addParticipant: (id, stream, username) =>
     set((state) => {
-      // Prevent duplicates
       const exists = state.participants.some((p) => p.id === id);
-      if (exists) return state;
-
-      const updatedParticipants = [...state.participants, { id, stream }];
+      if (exists) {
+        return {
+          participants: state.participants.map((p) =>
+            p.id === id ? { ...p, stream, username: username || p.username } : p
+          ),
+        };
+      }
+      const updated = [...state.participants, { id, stream, username }];
       return {
-        participants: updatedParticipants,
-        memberCount: updatedParticipants.length + 1, // +1 for local user
+        participants: updated,
+        memberCount: updated.length + 1,
       };
     }),
 
   removeParticipant: (id) =>
     set((state) => {
-      const updatedParticipants = state.participants.filter((p) => p.id !== id);
+      const updated = state.participants.filter((p) => p.id !== id);
       return {
-        participants: updatedParticipants,
-        memberCount: updatedParticipants.length + 1, // +1 for local user
+        participants: updated,
+        memberCount: updated.length + 1,
       };
     }),
 
-
   addMessage: (msg) =>
-    set((state) => ({
-      messages: [...state.messages, msg],
-    })),
+    set((state) => ({ messages: [...state.messages, msg] })),
+
+  setActiveSessionId: (id) => set({ activeSessionId: id }),
+  setShowRevisionPrompt: (show) => set({ showRevisionPrompt: show }),
+
+  resetRoomState: () =>
+    set({
+      roomName: null,
+      roomMeta: null,
+      ...initialTimer,
+      logs: [],
+      participants: [],
+      localStream: null,
+      messages: [],
+      memberCount: 1,
+      activeSessionId: null,
+      showRevisionPrompt: false,
+    }),
 }));
